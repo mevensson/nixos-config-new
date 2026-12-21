@@ -25,16 +25,23 @@ fi
 
 if [ -n "$agent_pane" ]; then
   agent_name="agent-$(printf '%s' "$ws" | tr '[:upper:]' '[:lower:]')"
-  attempt=0
-  while :; do
-    if err=$("$bin" agent start "$agent_name" --kind opencode --pane "$agent_pane" 2>&1 >/dev/null); then
-      break
-    fi
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 15 ]; then
-      printf 'agent start failed after %s attempts: %s\n' "$attempt" "$err" >&2
-      break
-    fi
-    sleep 0.5
-  done
+  # Herdr retries an initializing shell itself. A timeout can follow dispatch,
+  # so inspect the existing pane for diagnostics without launching again.
+  if ! err=$("$bin" agent start "$agent_name" --kind opencode --pane "$agent_pane" --timeout 90000 2>&1 >/dev/null); then
+    printf 'agent start failed for %s in %s: %s\n' "$agent_name" "$agent_pane" "$err" >&2
+    for resource in agent pane; do
+      if info=$("$bin" "$resource" get "$agent_pane" 2>&1); then
+        state=$(printf '%s' "$info" | jq -er --arg key "$resource" --arg ws "$ws" --arg pane "$agent_pane" '
+          .result[$key] | select(.workspace_id == $ws and .pane_id == $pane) |
+          if .agent_status == "blocked" then "blocked"
+          elif .launch_pending == true then "launch pending"
+          elif .agent == "opencode" then "OpenCode detected"
+          else "launch unconfirmed" end
+        ') || state='unexpected inspection response'
+        printf '%s: %s\n' "$resource" "$state" >&2
+      else
+        printf '%s inspection failed: %s\n' "$resource" "$info" >&2
+      fi
+    done
+  fi
 fi
