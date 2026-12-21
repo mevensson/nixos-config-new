@@ -35,9 +35,24 @@ for the installed helper, even if dispatch fails.
    lines and stop. On failure, show the command output verbatim and stop;
    the worktree may still have been created.
 
+## Recovery after a failed dispatch
+
 The helper waits for Herdr interactive readiness and OpenCode's rendered welcome
-input controls before submitting once. A startup-readiness failure means the
-prompt was not submitted. A submission/activity error (including
-`agent_prompt_stalled` or a timeout) does not prove the prompt was lost. Inspect
-the reported pane with `herdr agent get` and `herdr agent read` before deciding
-whether to resend; never automatically retry the prompt or recreate the worktree.
+input controls before submitting once. Use the failure message to distinguish
+these cases:
+
+- **Startup failure:** the helper sent no prompt. OpenCode may still be launching
+  in the existing pane, even if Herdr temporarily reports `agent_not_found`.
+- **Prompt rejected before submission:** the agent was blocked. Inspect the
+  blocked UI and ask the user before answering it.
+- **Submission or activity unconfirmed:** `agent_prompt_stalled` or a timeout
+  after a submission attempt can mean the prompt was delivered.
+
+If asked to recover, use the reported branch, path, workspace and pane. If the
+pane was unknown, locate it with `herdr pane list --workspace <workspace>`.
+Check `herdr pane get <pane>`, `herdr agent get <pane>` and
+`herdr agent read <pane> --source recent-unwrapped --lines 120`. Confirm the
+intended OpenCode session is ready and the original prompt was not submitted
+before sending any input. If delivery remains uncertain, stop and report that
+uncertainty. Never automatically resend, relaunch the agent or recreate the
+worktree.

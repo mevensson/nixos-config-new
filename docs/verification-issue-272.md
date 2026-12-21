@@ -85,5 +85,30 @@ Prompt/activity error handling remains separate and never resends automatically.
 - Shell syntax checks, ShellCheck 0.11.0, and `git diff --check` pass.
 - `nix flake check` passed during this checkpoint. No Nix files changed.
 
-Plugin launch handling and skill recovery documentation remain for the next
-implementation checkpoints. Live delayed-start verification has not yet run.
+## Step 3: single plugin launch
+
+`plugin/auto-tabs.sh` calls `agent start` once with `--timeout 90000`. On
+failure it logs the original error and inspects the agent and pane without
+relaunching. `sh users/profiles/programming/herdr/tests/auto-tabs.sh` passed
+all seven cases: success, pending after timeout, late detection, blocked, busy,
+transport failure and malformed inspection. Each asserted one launch attempt.
+
+## Step 4: recovery and integration checks
+
+The skill now separates startup failure, blocked rejection and uncertain delivery.
+Shell syntax checks, ShellCheck, `git diff --check` and `nix flake check` passed.
+
+Ran the checkout's helper and linked plugin against isolated Herdr 0.9.5
+servers and temporary Git repositories. A wrapper delayed OpenCode 2.6.4
+(`--standalone`) and recorded launches per workspace. A CLI shim intercepted
+`agent prompt` to count attempts without sending a task to a model.
+
+- **35-second delay:** one launch in the new workspace. All readiness reads
+  targeted `w2:p1`, followed by one prompt call with the original text.
+- **130-second delay:** one launch in the new workspace. The helper exhausted
+  its 120-second startup budget waiting for input controls, reported branch,
+  path, workspace and pane, and exited before submission.
+
+Herdr recognized the wrapper before the welcome screen appeared. These runs
+exercised the rendered-control check; the shell fixtures cover transient
+`agent_not_found`. Actual prompt acceptance and activity were not tested live.
