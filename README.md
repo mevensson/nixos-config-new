@@ -94,8 +94,7 @@ separately and retain their existing Home Manager profile imports.
 
 Run `nix develop --command fmt` and `nix develop --command check`. Flake checks
 cover discovery, disabled defaults, bundle overrides, prerequisites, and dormant
-child options. See [the issue #270 verification report](docs/verification-issue-270.md)
-for the baseline comparison and a reproducible comparison command.
+child options.
 
 # Create live-installer
 
