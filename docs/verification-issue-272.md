@@ -49,6 +49,41 @@ sh users/profiles/programming/herdr/tests/new-wt.sh
 - Shell syntax checks for both modified test scripts and `git diff --check`
   pass. No Nix files changed at this checkpoint.
 
-Remaining contract check for the helper implementation: determine the CLI's
-per-request transport deadline and cap inspection calls to the remaining shared
-startup budget where necessary.
+## Step 2: bounded, identity-aware helper startup
+
+`scripts/new-wt.sh` now uses one 120-second deadline for discovery and readiness.
+Every startup CLI inspection is capped by the remaining budget using coreutils
+`timeout`, with a one-second forced-termination grace period. This bounds the
+request independently of Herdr's internal transport timeout, including any
+protocol compatibility check performed by the CLI.
+
+Discovery errors and malformed lists are terminal. After discovery, the helper
+pins workspace, pane, and terminal identifiers, plus the agent name and native
+session identity when available. Only structured `agent_not_found` failures from
+get/read are retried, after successful workspace and pane inspection. A transient
+read failure restarts readiness inspection. Both Herdr readiness and the rendered
+welcome controls remain required. Startup failure reports resource identifiers,
+zero prompt submissions, and the possibility that startup is still in progress.
+Prompt/activity error handling remains separate and never resends automatically.
+
+### Verification
+
+- All 29 helper scenarios pass, including the three previously failing
+  regressions, discovery and readiness API errors, malformed responses, missing
+  resources, changed terminal/workspace/agent/session identity, incomplete welcome
+  controls, and a prompt/activity timeout.
+- The shared-deadline fixture spends 80 simulated seconds in discovery and 40
+  in transient get failures, then fails at 120 rather than resetting the budget.
+- A stalled get fixture leaves one second of budget and runs a real five-second
+  blocking command. The inspection is terminated before submission and reports
+  the startup inspection timeout.
+- Successful recovery fixtures assert exactly one call with the original
+  multiline prompt. Submission-error fixtures assert one attempt without retry;
+  all startup-failure fixtures assert zero attempts and resource diagnostics.
+- The fake clock now advances on polling sleeps, rather than on reads of the
+  clock, so adding inspections cannot artificially consume the startup budget.
+- Shell syntax checks, ShellCheck 0.11.0, and `git diff --check` pass.
+- `nix flake check` passed during this checkpoint. No Nix files changed.
+
+Plugin launch handling and skill recovery documentation remain for the next
+implementation checkpoints. Live delayed-start verification has not yet run.

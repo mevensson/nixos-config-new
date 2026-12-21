@@ -140,60 +140,135 @@ if [ -z "$ws" ]; then
   exit 1
 fi
 
-# The auto-tabs plugin starts the agent asynchronously; wait for it to appear.
+# Discovery and readiness share one budget, including individual CLI requests.
 pane=
-deadline=$(( $(date +%s) + 60 ))
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  pane=$(herdr agent list 2>/dev/null | jq -r --arg ws "$ws" 'first(.result.agents[]? | select(.workspace_id == $ws) | .pane_id) // empty' 2>/dev/null || true)
-  if [ -n "$pane" ]; then
-    break
-  fi
-  sleep 1
-done
-
-if [ -z "$pane" ]; then
-  printf 'new-wt: worktree created but no agent appeared in workspace %s\n' "$ws" >&2
-  printf 'new-wt: branch=%s path=%s workspace=%s\n' "$branch" "$wt_path" "$ws" >&2
-  printf 'new-wt: is the matte.auto-tabs herdr plugin enabled?\n' >&2
-  exit 1
-fi
-
-# OpenCode can be classified as idle before its TUI has mounted. Require both
-# Herdr's readiness signal and the welcome input controls, not idle alone.
+terminal=
+agent_name=
+session=
+deadline=$(( $(date +%s) + 120 ))
+last_condition='no agent appeared (is the matte.auto-tabs plugin enabled?)'
 startup_failed() {
   printf 'new-wt: %s; prompt was not submitted\n' "$1" >&2
   printf 'new-wt: branch=%s path=%s workspace=%s pane=%s\n' "$branch" "$wt_path" "$ws" "$pane" >&2
+  printf 'new-wt: the existing agent may still be launching; inspect these resources before recovery\n' >&2
   exit 1
 }
 
-deadline=$(( $(date +%s) + 30 ))
-ready=0
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  if ! agent_json=$(herdr agent get "$pane" 2>&1); then
-    printf '%s\n' "$agent_json" >&2
-    startup_failed 'could not inspect startup agent'
+startup_request() {
+  remaining=$((deadline - $(date +%s)))
+  if [ "$remaining" -le 0 ]; then
+    printf 'new-wt: timed out during startup inspection\n' >&2
+    return 124
   fi
-  if ! printf '%s' "$agent_json" | jq -e --arg ws "$ws" \
-    '.result.agent | .workspace_id == $ws and (.agent == "opencode" or (.agent == null and .launch_pending == true))' >/dev/null; then
+  request_status=0
+  timeout --kill-after=1s "${remaining}s" herdr "$@" || request_status=$?
+  if [ "$request_status" -eq 124 ] || [ "$request_status" -eq 137 ]; then
+    printf 'new-wt: timed out during startup inspection\n' >&2
+  fi
+  return "$request_status"
+}
+
+inspect_workspace() {
+  if ! workspace_json=$(startup_request workspace get "$ws" 2>&1); then
+    printf '%s\n' "$workspace_json" >&2
+    startup_failed 'could not inspect startup workspace'
+  fi
+  printf '%s' "$workspace_json" | jq -e --arg ws "$ws" \
+    '.error == null and .result.workspace.workspace_id == $ws' >/dev/null 2>&1 ||
+    startup_failed 'startup workspace disappeared or returned a malformed response'
+}
+
+inspect_pane() {
+  if ! pane_json=$(startup_request pane get "$pane" 2>&1); then
+    printf '%s\n' "$pane_json" >&2
+    startup_failed 'could not inspect startup pane'
+  fi
+  printf '%s' "$pane_json" | jq -e --arg ws "$ws" --arg pane "$pane" --arg terminal "$terminal" \
+    '.error == null and (.result.pane | .workspace_id == $ws and .pane_id == $pane and
+      .terminal_id == $terminal and (.agent == null or .agent == "opencode"))' >/dev/null 2>&1 ||
+    startup_failed 'startup pane disappeared or changed identity'
+  [ "$(printf '%s' "$pane_json" | jq -r '.result.pane.agent_status')" != blocked ] ||
+    startup_failed 'agent is blocked during startup'
+}
+
+startup_inspection_error() {
+  # Only this structured error is transient. CLI text and other API errors fail.
+  if printf '%s' "$1" | jq -e \
+    '.result == null and .error.code == "agent_not_found" and (.error.message | type == "string")' >/dev/null 2>&1; then
+    inspect_workspace
+    inspect_pane
+    last_condition='agent temporarily not found'
+  else
+    printf '%s\n' "$1" >&2
+    startup_failed "$2"
+  fi
+}
+
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if ! list_json=$(startup_request agent list 2>&1); then
+    printf '%s\n' "$list_json" >&2
+    startup_failed 'could not discover startup agent'
+  fi
+  printf '%s' "$list_json" | jq -e \
+    '.error == null and (.result.agents | type == "array" and all(.[];
+      (.workspace_id | type == "string") and (.pane_id | type == "string" and length > 0) and
+      (.terminal_id | type == "string" and length > 0)))' >/dev/null 2>&1 ||
+    startup_failed 'malformed startup agent list'
+  selected=$(printf '%s' "$list_json" | jq -c --arg ws "$ws" \
+    'first(.result.agents[] | select(.workspace_id == $ws)) // empty')
+  if [ -n "$selected" ]; then
+    pane=$(printf '%s' "$selected" | jq -r '.pane_id')
+    terminal=$(printf '%s' "$selected" | jq -r '.terminal_id')
+    agent_name=$(printf '%s' "$selected" | jq -r '.name // empty')
+    session=$(printf '%s' "$selected" | jq -cS '.agent_session // empty')
+    break
+  fi
+  inspect_workspace
+  sleep 1
+done
+
+# OpenCode can be classified as idle before its TUI has mounted. Require both
+# Herdr's readiness signal and the welcome input controls, not idle alone.
+ready=0
+while [ -n "$pane" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+  if ! agent_json=$(startup_request agent get "$pane" 2>&1); then
+    startup_inspection_error "$agent_json" 'could not inspect startup agent'
+    sleep 0.2
+    continue
+  fi
+  if ! printf '%s' "$agent_json" | jq -e --arg ws "$ws" --arg pane "$pane" --arg terminal "$terminal" --arg name "$agent_name" \
+    '.error == null and (.result.agent | .workspace_id == $ws and .pane_id == $pane and
+      .terminal_id == $terminal and ($name == "" or .name == $name) and
+      (.agent == "opencode" or (.agent == null and .launch_pending == true)) and
+      ((.launch_pending // false) | type == "boolean") and
+      ((.interactive_ready // false) | type == "boolean") and
+      (.agent_status | IN("idle", "done", "working", "unknown", "blocked")))' >/dev/null 2>&1; then
     startup_failed 'startup agent disappeared or changed identity'
   fi
+  current_session=$(printf '%s' "$agent_json" | jq -cS '.result.agent.agent_session // empty')
+  [ -z "$session" ] || [ "$session" = "$current_session" ] || startup_failed 'startup agent changed session identity'
+  session=$current_session
+  [ -n "$agent_name" ] || agent_name=$(printf '%s' "$agent_json" | jq -r '.result.agent.name // empty')
   status=$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_status')
   [ "$status" != blocked ] || startup_failed 'agent is blocked during startup'
+  last_condition='waiting for OpenCode interactive readiness and input controls'
   if printf '%s' "$agent_json" | jq -e \
     '.result.agent | .agent == "opencode" and .interactive_ready == true and (.agent_status == "idle" or .agent_status == "done")' >/dev/null; then
-    if ! screen=$(herdr agent read "$pane" --source detection --lines 120 2>&1); then
-      printf '%s\n' "$screen" >&2
-      startup_failed 'could not inspect startup input controls'
+    if ! screen=$(startup_request agent read "$pane" --source detection --lines 120 2>&1); then
+      startup_inspection_error "$screen" 'could not inspect startup input controls'
+      sleep 0.2
+      continue
     fi
     if printf '%s\n' "$screen" | grep -F 'Ask anything' >/dev/null &&
       printf '%s\n' "$screen" | grep -E 'tab +agents.*ctrl\+p +commands' >/dev/null; then
+      [ "$(date +%s)" -lt "$deadline" ] || break
       ready=1
       break
     fi
   fi
   sleep 0.2
 done
-[ "$ready" -eq 1 ] || startup_failed 'timed out waiting for OpenCode input controls'
+[ "$ready" -eq 1 ] || startup_failed "timed out during startup: $last_condition"
 
 if ! prompt_err=$(herdr agent prompt "$pane" "$prompt" --wait --timeout 120000 2>&1 >/dev/null); then
   code=$(printf '%s' "$prompt_err" | jq -r '.error.code // empty' 2>/dev/null || true)
